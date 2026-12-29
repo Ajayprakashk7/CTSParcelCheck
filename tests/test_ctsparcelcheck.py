@@ -1,4 +1,8 @@
 import json
+import io
+import errno
+import struct
+from contextlib import redirect_stdout
 import os
 from pathlib import Path
 import shutil
@@ -306,6 +310,193 @@ class Fixture(unittest.TestCase):
         with mock.patch.object(core,"hash_member",side_effect=mutate):
             with self.assertRaisesRegex(core.InputError,"bundle-changed"):
                 core.scan(self.src,ids,key)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin extended ACL")
+    def test_inherited_world_read_acl_blocks_output_before_bytes(self):
+        parent=self.base/"acl-parent"
+        parent.mkdir()
+        subprocess.run(["chmod","+a","everyone allow read,file_inherit",str(parent)],check=True)
+        target=parent/"key"
+        code,out=self.cli("keygen","--key",target)
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"private-file-extended-acl")
+        self.assertEqual(target.stat().st_size,0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin extended ACL")
+    def test_existing_private_mode_but_acl_read_grant_blocks_key(self):
+        subprocess.run(["chmod","+a","everyone allow read",str(self.key)],check=True)
+        self.assertEqual(self.key.stat().st_mode & 0o777,0o600)
+        code,out=self.call("capture")
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"private-file-extended-acl")
+        self.assertFalse(self.receipt.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin extended ACL")
+    def test_inherited_world_read_acl_blocks_receipt_before_bytes(self):
+        parent=self.base/"acl-parent"
+        parent.mkdir()
+        subprocess.run(["chmod","+a","everyone allow read,file_inherit",str(parent)],check=True)
+        target=parent/"receipt"
+        code,out=self.call("capture",receipt=target)
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"private-file-extended-acl")
+        self.assertEqual(target.stat().st_size,0)
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(os,"setxattr"), "Linux POSIX ACL")
+    def test_linux_named_access_acl_even_masked_blocks_private_key(self):
+        # Linux POSIX access ACL xattr: 0x02 version; named user entry,
+        # zero group mask. Mode remains 0600, but refuse all access ACLs.
+        ident=12345 if os.getuid()!=12345 else 12346
+        entries=[(0x01,6,0xffffffff),(0x02,4,ident),(0x04,0,0xffffffff),
+                 (0x10,0,0xffffffff),(0x20,0,0xffffffff)]
+        acl=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*x) for x in entries)
+        try:
+            os.setxattr(self.key,"system.posix_acl_access",acl)
+        except OSError as exc:
+            if exc.errno in (errno.ENOTSUP,errno.EOPNOTSUPP):
+                self.skipTest("filesystem does not support POSIX ACL")
+            raise
+        self.assertEqual(self.key.stat().st_mode & 0o777,0o600)
+        code,out=self.call("capture")
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"private-file-extended-acl")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux POSIX ACL")
+    def test_linux_acl_inspection_unknown_error_fails_closed(self):
+        fd=os.open(self.key,os.O_RDONLY)
+        try:
+            with mock.patch.object(core.os,"getxattr",side_effect=OSError(errno.ENOTSUP,"synthetic")):
+                with self.assertRaisesRegex(core.InputError,"private-file-acl-unavailable"):
+                    core.private_permissions(fd,os.fstat(fd))
+        finally:
+            os.close(fd)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin ACL")
+    def test_darwin_acl_inspection_unknown_error_fails_closed(self):
+        import ctypes
+        fd=os.open(self.key,os.O_RDONLY)
+        try:
+            with mock.patch.object(ctypes,"CDLL",side_effect=OSError("synthetic")):
+                with self.assertRaisesRegex(core.InputError,"private-file-acl-unavailable"):
+                    core.private_permissions(fd,os.fstat(fd))
+        finally:
+            os.close(fd)
+
+    def test_output_same_size_corruption_during_fsync_blocks_success(self):
+        path=self.base/"newkey"
+        real_fsync=os.fsync
+        def corrupt(fd):
+            real_fsync(fd)
+            path.write_bytes(b"Y"*32)
+        with mock.patch.object(core.os,"fsync",side_effect=corrupt):
+            with self.assertRaises((core.InputError,OSError)):
+                core.write_new(path,b"X"*32)
+
+    def test_output_renamed_during_write_cannot_report_success(self):
+        path = self.base/"newkey"
+        moved = self.base/"moved"
+        real_fsync = os.fsync
+        def rename(fd):
+            real_fsync(fd)
+            path.rename(moved)
+        with mock.patch.object(core.os, "fsync", side_effect=rename):
+            with self.assertRaises((core.InputError, OSError)):
+                core.write_new(path, b"X"*32)
+        self.assertFalse(path.exists())
+        self.assertEqual(moved.read_bytes(), b"X"*32)
+
+    def test_output_replaced_during_write_cannot_report_success(self):
+        path = self.base/"newkey"
+        moved = self.base/"moved"
+        real_fsync = os.fsync
+        def replace(fd):
+            real_fsync(fd)
+            path.rename(moved)
+            path.write_bytes(b"not ours")
+        with mock.patch.object(core.os, "fsync", side_effect=replace):
+            with self.assertRaises((core.InputError, OSError)):
+                core.write_new(path, b"X"*32)
+        self.assertEqual(path.read_bytes(), b"not ours")
+
+    def test_output_parent_rebound_during_write_cannot_report_success(self):
+        parent = self.base/"output"
+        parent.mkdir()
+        path = parent/"key"
+        real_fsync = os.fsync
+        def replace_parent(fd):
+            real_fsync(fd)
+            parent.rename(self.base/"moved")
+            parent.mkdir()
+        with mock.patch.object(core.os, "fsync", side_effect=replace_parent):
+            with self.assertRaises((core.InputError, OSError)):
+                core.write_new(path, b"X"*32)
+        self.assertFalse(path.exists())
+
+    def test_output_hardlinked_during_write_cannot_report_success(self):
+        path = self.base/"newkey"
+        real_fsync = os.fsync
+        def link(fd):
+            real_fsync(fd)
+            os.link(path, self.base/"other")
+        with mock.patch.object(core.os, "fsync", side_effect=link):
+            with self.assertRaises((core.InputError, OSError)):
+                core.write_new(path, b"X"*32)
+
+    def test_generated_key_has_owner_rw_under_restrictive_umask(self):
+        path = self.base/"newkey"
+        old_umask = os.umask(0o777)
+        try:
+            core.write_new(path, b"X"*32)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.read_bytes(), b"X"*32)
+
+    def direct_call(self, command):
+        output=io.StringIO()
+        with redirect_stdout(output):
+            code=core.main([command,"--bundle",str(self.src if command=="capture" else self.dst),
+                            "--plan",str(self.plan),"--key",str(self.key),"--receipt",str(self.receipt)])
+        raw=output.getvalue()
+        self.assertNotIn(self.secret,raw)
+        self.assertNotIn(str(self.base),raw)
+        return code,json.loads(raw)
+
+    def test_changed_plan_during_scan_blocks_capture(self):
+        original = core.scan
+        def mutate(*args):
+            result = original(*args)
+            self.write_plan({"schema":1,"requests":[self.secret]})
+            return result
+        with mock.patch.object(core, "scan", side_effect=mutate):
+            code,out=self.direct_call("capture")
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"control-file-changed")
+        self.assertFalse(self.receipt.exists())
+
+    def test_changed_key_during_scan_blocks_verify(self):
+        self.baseline()
+        original = core.scan
+        def mutate(*args):
+            result = original(*args)
+            self.key.write_bytes(b"X"*32)
+            return result
+        with mock.patch.object(core, "scan", side_effect=mutate):
+            code,out=self.direct_call("verify")
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"control-file-changed")
+
+    def test_changed_receipt_during_scan_blocks_verify(self):
+        self.baseline()
+        original = core.scan
+        def mutate(*args):
+            result = original(*args)
+            self.receipt.write_text("changed")
+            return result
+        with mock.patch.object(core, "scan", side_effect=mutate):
+            code,out=self.direct_call("verify")
+        self.assertEqual(code,2)
+        self.assertEqual(out["issue"],"control-file-changed")
 
     def test_bad_command_cannot_echo_raw_argument(self):
         self.assertEqual(self.cli("QZ9K123456")[1]["issue"],"invalid-command-line")

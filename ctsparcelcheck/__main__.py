@@ -1,5 +1,6 @@
 """Offline classic SAP CTS staging-parcel byte-custody checker."""
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -55,7 +56,7 @@ def mark(st):
             st.st_mtime_ns, st.st_ctime_ns)
 
 def os_supported():
-    return (os.name == "posix" and hasattr(os, "O_NOFOLLOW") and
+    return (sys.platform in ("darwin", "linux") and os.name == "posix" and hasattr(os, "O_NOFOLLOW") and
             hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK") and
             os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd and
             os.scandir in os.supports_fd and os.stat in os.supports_follow_symlinks)
@@ -88,6 +89,45 @@ def parent_file(path):
     with directory(dirname or ".") as fd:
         yield fd, name
 
+def private_permissions(fd, record):
+    require(not (record.st_mode & 0o077) and record.st_uid == os.getuid(),
+            "private-file-permissions")
+    # macOS extended ACLs can grant access even when POSIX mode is 0600.
+    # Refuse any extended ACL rather than attempting to interpret it.
+    if sys.platform == "darwin":
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            get_acl = libc.acl_get_fd_np
+            get_acl.argtypes = [ctypes.c_int, ctypes.c_int]
+            get_acl.restype = ctypes.c_void_p
+            free_acl = libc.acl_free
+            free_acl.argtypes = [ctypes.c_void_p]
+            free_acl.restype = ctypes.c_int
+            ctypes.set_errno(0)
+            acl = get_acl(fd, 0x00000100)  # Darwin ACL_TYPE_EXTENDED.
+            error = ctypes.get_errno()
+        except (ImportError, AttributeError, OSError, TypeError, ValueError):
+            raise InputError("private-file-acl-unavailable") from None
+        if acl:
+            try:
+                raise InputError("private-file-extended-acl")
+            finally:
+                free_acl(acl)
+        # Darwin reports ENOENT when the file has no extended ACL.
+        require(error == errno.ENOENT, "private-file-acl-unavailable")
+    elif sys.platform == "linux":
+        try:
+            os.getxattr(fd, "system.posix_acl_access")
+        except OSError as exc:
+            # ENODATA means the named access ACL does not exist. Unsupported
+            # or other errors cannot prove absence; refuse rather than infer.
+            require(exc.errno == errno.ENODATA, "private-file-acl-unavailable")
+        except (AttributeError, TypeError):
+            raise InputError("private-file-acl-unavailable") from None
+        else:
+            raise InputError("private-file-extended-acl")
+
 @contextmanager
 def regular(fd, name, limit, *, private=False):
     pre = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -99,15 +139,16 @@ def regular(fd, name, limit, *, private=False):
         start = os.fstat(raw)
         require(mark(start) == mark(pre), "input-changed")
         if private:
-            require(not (start.st_mode & 0o077) and start.st_uid == os.getuid(),
-                    "private-file-permissions")
+            private_permissions(raw, start)
         yield raw, start
         require(mark(os.fstat(raw)) == mark(start) == mark(os.stat(name, dir_fd=fd,
                                                                   follow_symlinks=False)), "input-changed")
+        if private:
+            private_permissions(raw, os.fstat(raw))
     finally:
         os.close(raw)
 
-def read_file(path, limit, *, private=False):
+def read_file(path, limit, *, private=False, controls=None):
     with parent_file(path) as (fd, name):
         with regular(fd, name, limit, private=private) as (raw, start):
             result = bytearray()
@@ -117,27 +158,67 @@ def read_file(path, limit, *, private=False):
                     break
                 result.extend(data)
             require(len(result) == start.st_size and len(result) <= limit, "input-changed")
-            return bytes(result)
+        if controls is not None:
+            controls.append((path, limit, mark(start)))
+        return bytes(result)
+
+def recheck_controls(controls):
+    for path, limit, expected in controls:
+        try:
+            with parent_file(path) as (fd, name):
+                with regular(fd, name, limit, private=True) as (_raw, record):
+                    require(mark(record) == expected, "control-file-changed")
+        except (InputError, OSError):
+            raise InputError("control-file-changed") from None
 
 def write_new(path, data):
     # Never replace an existing file, including a symbolic or hard link.
     with parent_file(path) as (fd, name):
-        raw = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        parent_id = mark(os.fstat(fd))[:2]
+        raw = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                       0o600, dir_fd=fd)
-        completed = False
         try:
+            # Explicit owner read/write mode even under a restrictive umask.
+            # No secret bytes are written before checking inherited ACLs.
+            os.fchmod(raw, 0o600)
+            created = os.fstat(raw)
+            require(stat.S_ISREG(created.st_mode) and created.st_nlink == 1,
+                    "output-changed")
+            private_permissions(raw, created)
+            require(mark(created) == mark(os.stat(name, dir_fd=fd,
+                                                   follow_symlinks=False)), "output-changed")
             pending = memoryview(data)
             while pending:
                 n = os.write(raw, pending)
                 require(n > 0, "output-write-failed")
                 pending = pending[n:]
+            written = os.fstat(raw)
             os.fsync(raw)
-            completed = True
+            finished = os.fstat(raw)
+            require(stat.S_ISREG(finished.st_mode) and finished.st_nlink == 1 and
+                    finished.st_size == len(data) and mark(written) == mark(finished),
+                    "output-changed")
+            os.lseek(raw, 0, os.SEEK_SET)
+            readback = bytearray()
+            while len(readback) <= len(data):
+                part = os.read(raw, min(1024**2, len(data) + 1 - len(readback)))
+                if not part:
+                    break
+                readback.extend(part)
+            require(hmac.compare_digest(readback, data) and mark(os.fstat(raw)) == mark(finished),
+                    "output-changed")
+            private_permissions(raw, finished)
+            require(mark(finished) == mark(os.stat(name, dir_fd=fd,
+                                                   follow_symlinks=False)), "output-changed")
+            # Re-open the named parent path to detect a directory rename/rebind.
+            with parent_file(path) as (reopened, entry):
+                require(mark(os.fstat(reopened))[:2] == parent_id and
+                        mark(os.stat(entry, dir_fd=reopened, follow_symlinks=False)) ==
+                        mark(finished), "output-changed")
         finally:
-            # Leave a failed/partial file safely private; don't unlink a file
-            # which might have been replaced by another process.
+            # An error may leave an empty or partial file; do not unlink a
+            # pathname that may have been replaced by another process.
             os.close(raw)
-        require(completed, "output-write-failed")
 
 def outside_bundle(bundle, control_paths):
     absolute = os.path.abspath(bundle)
@@ -153,8 +234,8 @@ def outside_bundle(bundle, control_paths):
                 break
             current = os.path.dirname(current)
 
-def read_plan(path):
-    value = decode(read_file(path, MAX_PLAN, private=True))
+def read_plan(path, controls=None):
+    value = decode(read_file(path, MAX_PLAN, private=True, controls=controls))
     strict_keys(value, ["schema", "requests"], "invalid-plan")
     require(type(value["schema"]) is int and value["schema"] == 1, "invalid-plan")
     ids = value["requests"]
@@ -163,8 +244,8 @@ def read_plan(path):
     require(len(set(ids)) == len(ids), "duplicate-request-id")
     return ids
 
-def get_key(path):
-    key = read_file(path, 32, private=True)
+def get_key(path, controls=None):
+    key = read_file(path, 32, private=True, controls=controls)
     require(len(key) == 32, "invalid-key-length")
     return key
 
@@ -265,8 +346,8 @@ def seal(ids, rows, key):
     body = {"schema": 1, "plan_tag": tag(key, b"ctsparcelcheck-plan-v1", ids), "files": rows}
     return {**body, "mac": tag(key, b"ctsparcelcheck-receipt-v1", body)}
 
-def load_receipt(path, ids, key):
-    receipt = decode(read_file(path, MAX_RECEIPT, private=True))
+def load_receipt(path, ids, key, controls=None):
+    receipt = decode(read_file(path, MAX_RECEIPT, private=True, controls=controls))
     strict_keys(receipt, ["schema", "plan_tag", "files", "mac"], "invalid-receipt")
     require(type(receipt["schema"]) is int and receipt["schema"] == 1, "invalid-receipt")
     for field in ("plan_tag", "mac"):
@@ -311,16 +392,20 @@ def main(argv=None):
             report("key-created")
             return 0
         outside_bundle(args.bundle, (args.plan, args.key, args.receipt))
-        ids = read_plan(args.plan)
-        key = get_key(args.key)
+        controls = []
+        ids = read_plan(args.plan, controls)
+        key = get_key(args.key, controls)
         if args.command == "verify":
-            before = load_receipt(args.receipt, ids, key)
+            before = load_receipt(args.receipt, ids, key, controls)
         rows, findings = scan(args.bundle, ids, key)
+        recheck_controls(controls)
         if findings:
             report("mismatch", findings=findings)
             return 1
         if args.command == "capture":
+            outside_bundle(args.bundle, (args.plan, args.key, args.receipt))
             write_new(args.receipt, canonical(seal(ids, rows, key)) + b"\n")
+            recheck_controls(controls)
             report("captured", request_count=len(ids), file_count=len(rows))
             return 0
         for a, b in zip(before, rows):
