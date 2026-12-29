@@ -346,7 +346,7 @@ class Fixture(unittest.TestCase):
     def test_linux_named_access_acl_even_masked_blocks_private_key(self):
         # Linux POSIX access ACL xattr: 0x02 version; named user entry,
         # zero group mask. Mode remains 0600, but refuse all access ACLs.
-        ident=12345 if os.getuid()!=12345 else 12346
+        ident=os.getuid()
         entries=[(0x01,6,0xffffffff),(0x02,4,ident),(0x04,0,0xffffffff),
                  (0x10,0,0xffffffff),(0x20,0,0xffffffff)]
         acl=struct.pack("<I",2)+b"".join(struct.pack("<HHI",*x) for x in entries)
