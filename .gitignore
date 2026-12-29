@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+.DS_Store
+.env*
+*.key
+*.receipt
+*receipt*.json
+plan*.json
+cofiles/
+data/
+private/
+workspace/

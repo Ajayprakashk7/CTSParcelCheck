@@ -1,0 +1,33 @@
+[build-system]
+requires = ["uv_build>=0.9.18,<0.10"]
+build-backend = "uv_build"
+
+[project]
+name = "ctsparcelcheck"
+version = "0.1.0"
+description = "Offline pre-import byte-custody verification for classic SAP CTS staging parcels"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+keywords = ["sap", "basis", "cts", "transport", "evidence", "checksum"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance"
+]
+
+[project.urls]
+Repository = "https://github.com/Ajayprakashk7/CTSParcelCheck"
+Issues = "https://github.com/Ajayprakashk7/CTSParcelCheck/issues"
+
+[project.scripts]
+ctsparcelcheck = "ctsparcelcheck.__main__:main"
+
+[tool.uv.build-backend]
+module-root = ""
+module-name = "ctsparcelcheck"
+source-include = ["examples/**", "tests/**", "docs/**", "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md", ".github/workflows/**"]
