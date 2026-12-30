@@ -39,3 +39,5 @@
     });
   }));
 })();
+
+(() => {const file=document.querySelector('#parcel-file');document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>{const changed=b.dataset.view==='mismatch';file.textContent=changed?'data/ · changed':'data/';file.classList.toggle('danger',changed)}))})();
